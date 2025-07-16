@@ -1,0 +1,320 @@
+(define-constant contract-owner tx-sender)
+(define-constant err-owner-only (err u100))
+(define-constant err-invalid-proof (err u101))
+(define-constant err-access-denied (err u102))
+(define-constant err-already-registered (err u103))
+(define-constant err-not-registered (err u104))
+(define-constant err-invalid-challenge (err u105))
+(define-constant err-proof-expired (err u106))
+(define-constant err-invalid-commitment (err u107))
+
+(define-data-var proof-validity-duration uint u1440)
+(define-data-var challenge-difficulty uint u1000000)
+(define-data-var total-registered-users uint u0)
+(define-data-var total-access-attempts uint u0)
+(define-data-var total-successful-accesses uint u0)
+
+(define-map user-commitments
+  { user: principal }
+  {
+    commitment-hash: (buff 32),
+    registered-at: uint,
+    access-level: uint,
+    total-accesses: uint,
+    last-access: uint
+  }
+)
+
+(define-map access-proofs
+  { proof-id: uint }
+  {
+    user: principal,
+    proof-hash: (buff 32),
+    challenge: uint,
+    response: uint,
+    created-at: uint,
+    is-verified: bool,
+    access-granted: bool
+  }
+)
+
+(define-map resource-access
+  { resource-id: uint }
+  {
+    name: (string-ascii 64),
+    required-level: uint,
+    total-accesses: uint,
+    is-active: bool,
+    created-by: principal
+  }
+)
+
+(define-map user-sessions
+  { user: principal }
+  {
+    session-id: uint,
+    proof-id: uint,
+    expires-at: uint,
+    is-active: bool
+  }
+)
+
+(define-data-var next-proof-id uint u1)
+(define-data-var next-resource-id uint u1)
+(define-data-var next-session-id uint u1)
+
+(define-read-only (get-user-commitment (user principal))
+  (map-get? user-commitments { user: user })
+)
+
+(define-read-only (get-proof-details (proof-id uint))
+  (map-get? access-proofs { proof-id: proof-id })
+)
+
+(define-read-only (get-resource-info (resource-id uint))
+  (map-get? resource-access { resource-id: resource-id })
+)
+
+(define-read-only (get-user-session (user principal))
+  (map-get? user-sessions { user: user })
+)
+
+(define-read-only (get-contract-stats)
+  {
+    total-users: (var-get total-registered-users),
+    total-attempts: (var-get total-access-attempts),
+    total-successful: (var-get total-successful-accesses),
+    proof-validity: (var-get proof-validity-duration),
+    challenge-difficulty: (var-get challenge-difficulty)
+  }
+)
+
+(define-read-only (is-user-registered (user principal))
+  (is-some (map-get? user-commitments { user: user }))
+)
+
+(define-read-only (is-session-valid (user principal))
+  (match (map-get? user-sessions { user: user })
+    session (and 
+      (get is-active session)
+      (> (get expires-at session) stacks-block-height)
+    )
+    false
+  )
+)
+
+(define-read-only (generate-challenge (seed uint))
+  (+ (var-get challenge-difficulty) 
+     (mod (+ seed stacks-block-height (stx-get-balance tx-sender)) u999999))
+)
+
+(define-private (hash-secret (secret uint) (nonce uint))
+  (keccak256 (concat 
+    (unwrap-panic (to-consensus-buff? secret))
+    (unwrap-panic (to-consensus-buff? nonce))
+  ))
+)
+
+(define-private (verify-commitment (secret uint) (nonce uint) (commitment (buff 32)))
+  (is-eq commitment (hash-secret secret nonce))
+)
+
+(define-private (calculate-proof-response (secret uint) (challenge uint))
+  (+ secret challenge)
+)
+
+(define-private (verify-proof-response (response uint) (challenge uint) (commitment (buff 32)))
+  (let (
+    (derived-secret (- response challenge))
+    (test-commitment (hash-secret derived-secret u0))
+  )
+    (is-eq commitment test-commitment)
+  )
+)
+
+(define-public (register-user (commitment-hash (buff 32)) (access-level uint))
+  (let (
+    (user tx-sender)
+  )
+    (asserts! (not (is-user-registered user)) err-already-registered)
+    (asserts! (<= access-level u10) err-invalid-commitment)
+    
+    (map-set user-commitments
+      { user: user }
+      {
+        commitment-hash: commitment-hash,
+        registered-at: stacks-block-height,
+        access-level: access-level,
+        total-accesses: u0,
+        last-access: u0
+      }
+    )
+    
+    (var-set total-registered-users (+ (var-get total-registered-users) u1))
+    (ok true)
+  )
+)
+
+(define-public (create-resource (name (string-ascii 64)) (required-level uint))
+  (let (
+    (resource-id (var-get next-resource-id))
+  )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (<= required-level u10) err-invalid-commitment)
+    
+    (map-set resource-access
+      { resource-id: resource-id }
+      {
+        name: name,
+        required-level: required-level,
+        total-accesses: u0,
+        is-active: true,
+        created-by: tx-sender
+      }
+    )
+    
+    (var-set next-resource-id (+ resource-id u1))
+    (ok resource-id)
+  )
+)
+
+(define-public (submit-proof (secret uint) (challenge uint))
+  (let (
+    (user tx-sender)
+    (proof-id (var-get next-proof-id))
+    (response (calculate-proof-response secret challenge))
+    (user-data (unwrap! (get-user-commitment user) err-not-registered))
+    (commitment (get commitment-hash user-data))
+  )
+    (asserts! (is-user-registered user) err-not-registered)
+    (asserts! (>= challenge (var-get challenge-difficulty)) err-invalid-challenge)
+    
+    (let (
+      (is-valid (verify-proof-response response challenge commitment))
+    )
+      (map-set access-proofs
+        { proof-id: proof-id }
+        {
+          user: user,
+          proof-hash: (keccak256 (concat 
+            (unwrap-panic (to-consensus-buff? secret))
+            (unwrap-panic (to-consensus-buff? challenge))
+          )),
+          challenge: challenge,
+          response: response,
+          created-at: stacks-block-height,
+          is-verified: is-valid,
+          access-granted: is-valid
+        }
+      )
+      
+      (var-set next-proof-id (+ proof-id u1))
+      (var-set total-access-attempts (+ (var-get total-access-attempts) u1))
+      
+      (if is-valid
+        (begin
+          (var-set total-successful-accesses (+ (var-get total-successful-accesses) u1))
+          (ok proof-id)
+        )
+        err-invalid-proof
+      )
+    )
+  )
+)
+
+(define-public (request-access (resource-id uint) (proof-id uint))
+  (let (
+    (user tx-sender)
+    (proof-data (unwrap! (get-proof-details proof-id) err-invalid-proof))
+    (resource-data (unwrap! (get-resource-info resource-id) err-not-registered))
+    (user-data (unwrap! (get-user-commitment user) err-not-registered))
+    (session-id (var-get next-session-id))
+  )
+    (asserts! (is-eq (get user proof-data) user) err-access-denied)
+    (asserts! (get is-verified proof-data) err-invalid-proof)
+    (asserts! (get access-granted proof-data) err-access-denied)
+    (asserts! (get is-active resource-data) err-access-denied)
+    (asserts! (>= stacks-block-height (+ (get created-at proof-data) (var-get proof-validity-duration))) err-proof-expired)
+    (asserts! (>= (get access-level user-data) (get required-level resource-data)) err-access-denied)
+    
+    (map-set user-sessions
+      { user: user }
+      {
+        session-id: session-id,
+        proof-id: proof-id,
+        expires-at: (+ stacks-block-height u144),
+        is-active: true
+      }
+    )
+    
+    (map-set user-commitments
+      { user: user }
+      (merge user-data {
+        total-accesses: (+ (get total-accesses user-data) u1),
+        last-access: stacks-block-height
+      })
+    )
+    
+    (map-set resource-access
+      { resource-id: resource-id }
+      (merge resource-data {
+        total-accesses: (+ (get total-accesses resource-data) u1)
+      })
+    )
+    
+    (var-set next-session-id (+ session-id u1))
+    (ok session-id)
+  )
+)
+
+(define-public (revoke-access (user principal))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (is-user-registered user) err-not-registered)
+    
+    (match (map-get? user-sessions { user: user })
+      session (map-set user-sessions
+        { user: user }
+        (merge session { is-active: false })
+      )
+      true
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (deactivate-resource (resource-id uint))
+  (let (
+    (resource-data (unwrap! (get-resource-info resource-id) err-not-registered))
+  )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    
+    (map-set resource-access
+      { resource-id: resource-id }
+      (merge resource-data { is-active: false })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (update-proof-validity (new-duration uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (and (>= new-duration u1) (<= new-duration u10080)) err-invalid-proof)
+    
+    (var-set proof-validity-duration new-duration)
+    (ok true)
+  )
+)
+
+(define-public (update-challenge-difficulty (new-difficulty uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (>= new-difficulty u100000) err-invalid-challenge)
+    
+    (var-set challenge-difficulty new-difficulty)
+    (ok true)
+  )
+)
