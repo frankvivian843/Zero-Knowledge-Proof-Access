@@ -7,12 +7,16 @@
 (define-constant err-invalid-challenge (err u105))
 (define-constant err-proof-expired (err u106))
 (define-constant err-invalid-commitment (err u107))
+(define-constant err-insufficient-reputation (err u108))
+(define-constant err-reputation-penalty (err u109))
 
 (define-data-var proof-validity-duration uint u1440)
 (define-data-var challenge-difficulty uint u1000000)
 (define-data-var total-registered-users uint u0)
 (define-data-var total-access-attempts uint u0)
 (define-data-var total-successful-accesses uint u0)
+(define-data-var reputation-decay-rate uint u5)
+(define-data-var reputation-bonus-threshold uint u100)
 
 (define-map user-commitments
   { user: principal }
@@ -59,6 +63,18 @@
   }
 )
 
+(define-map user-reputation
+  { user: principal }
+  {
+    reputation-score: uint,
+    successful-proofs: uint,
+    failed-proofs: uint,
+    last-activity: uint,
+    consecutive-successes: uint,
+    reputation-level: uint
+  }
+)
+
 (define-data-var next-proof-id uint u1)
 (define-data-var next-resource-id uint u1)
 (define-data-var next-session-id uint u1)
@@ -77,6 +93,10 @@
 
 (define-read-only (get-user-session (user principal))
   (map-get? user-sessions { user: user })
+)
+
+(define-read-only (get-user-reputation (user principal))
+  (map-get? user-reputation { user: user })
 )
 
 (define-read-only (get-contract-stats)
@@ -108,6 +128,36 @@
      (mod (+ seed stacks-block-height (stx-get-balance tx-sender)) u999999))
 )
 
+(define-read-only (calculate-reputation-score (user principal))
+  (match (map-get? user-reputation { user: user })
+    reputation 
+    (let (
+      (base-score (get reputation-score reputation))
+      (decay-blocks (- stacks-block-height (get last-activity reputation)))
+      (decay-amount (* decay-blocks (var-get reputation-decay-rate)))
+    )
+      (if (> decay-amount base-score)
+        u0
+        (- base-score decay-amount)
+      )
+    )
+    u0
+  )
+)
+
+(define-read-only (get-reputation-level (user principal))
+  (let (
+    (score (calculate-reputation-score user))
+  )
+    (if (>= score u1000) u5
+    (if (>= score u500) u4
+    (if (>= score u200) u3
+    (if (>= score u50) u2
+    (if (>= score u10) u1
+    u0)))))
+  )
+)
+
 (define-private (hash-secret (secret uint) (nonce uint))
   (keccak256 (concat 
     (unwrap-panic (to-consensus-buff? secret))
@@ -132,6 +182,58 @@
   )
 )
 
+(define-private (update-user-reputation (user principal) (is-success bool))
+  (let (
+    (current-reputation (default-to 
+      {
+        reputation-score: u10,
+        successful-proofs: u0,
+        failed-proofs: u0,
+        last-activity: stacks-block-height,
+        consecutive-successes: u0,
+        reputation-level: u1
+      }
+      (map-get? user-reputation { user: user })
+    ))
+  )
+    (if is-success
+      (let (
+        (new-consecutive (+ (get consecutive-successes current-reputation) u1))
+        (bonus-points (if (>= new-consecutive (var-get reputation-bonus-threshold)) u50 u10))
+        (new-score (+ (get reputation-score current-reputation) bonus-points))
+      )
+        (map-set user-reputation
+          { user: user }
+          (merge current-reputation {
+            reputation-score: new-score,
+            successful-proofs: (+ (get successful-proofs current-reputation) u1),
+            last-activity: stacks-block-height,
+            consecutive-successes: new-consecutive,
+            reputation-level: (get-reputation-level user)
+          })
+        )
+      )
+      (let (
+        (penalty-points (if (> u20 (get reputation-score current-reputation)) 
+                          (get reputation-score current-reputation) 
+                          u20))
+        (new-score (- (get reputation-score current-reputation) penalty-points))
+      )
+        (map-set user-reputation
+          { user: user }
+          (merge current-reputation {
+            reputation-score: new-score,
+            failed-proofs: (+ (get failed-proofs current-reputation) u1),
+            last-activity: stacks-block-height,
+            consecutive-successes: u0,
+            reputation-level: (get-reputation-level user)
+          })
+        )
+      )
+    )
+  )
+)
+
 (define-public (register-user (commitment-hash (buff 32)) (access-level uint))
   (let (
     (user tx-sender)
@@ -151,6 +253,7 @@
     )
     
     (var-set total-registered-users (+ (var-get total-registered-users) u1))
+    (update-user-reputation user true)
     (ok true)
   )
 )
@@ -214,9 +317,13 @@
       (if is-valid
         (begin
           (var-set total-successful-accesses (+ (var-get total-successful-accesses) u1))
+          (update-user-reputation user true)
           (ok proof-id)
         )
-        err-invalid-proof
+        (begin
+          (update-user-reputation user false)
+          err-invalid-proof
+        )
       )
     )
   )
@@ -236,6 +343,7 @@
     (asserts! (get is-active resource-data) err-access-denied)
     (asserts! (>= stacks-block-height (+ (get created-at proof-data) (var-get proof-validity-duration))) err-proof-expired)
     (asserts! (>= (get access-level user-data) (get required-level resource-data)) err-access-denied)
+    (asserts! (>= (get-reputation-level user) (get required-level resource-data)) err-insufficient-reputation)
     
     (map-set user-sessions
       { user: user }
@@ -316,5 +424,73 @@
     
     (var-set challenge-difficulty new-difficulty)
     (ok true)
+  )
+)
+
+(define-public (create-reputation-resource (name (string-ascii 64)) (required-reputation-level uint))
+  (let (
+    (resource-id (var-get next-resource-id))
+  )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (<= required-reputation-level u5) err-invalid-commitment)
+    
+    (map-set resource-access
+      { resource-id: resource-id }
+      {
+        name: name,
+        required-level: required-reputation-level,
+        total-accesses: u0,
+        is-active: true,
+        created-by: tx-sender
+      }
+    )
+    
+    (var-set next-resource-id (+ resource-id u1))
+    (ok resource-id)
+  )
+)
+
+(define-public (boost-reputation (target-user principal))
+  (let (
+    (current-reputation (unwrap! (get-user-reputation target-user) err-not-registered))
+    (bonus-amount u25)
+    (new-score (+ (get reputation-score current-reputation) bonus-amount))
+  )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    
+    (map-set user-reputation
+      { user: target-user }
+      (merge current-reputation {
+        reputation-score: new-score,
+        last-activity: stacks-block-height,
+        reputation-level: (get-reputation-level target-user)
+      })
+    )
+    
+    (ok new-score)
+  )
+)
+
+(define-public (penalize-reputation (target-user principal))
+  (let (
+    (current-reputation (unwrap! (get-user-reputation target-user) err-not-registered))
+    (penalty-amount u50)
+    (new-score (if (> penalty-amount (get reputation-score current-reputation))
+                  u0
+                  (- (get reputation-score current-reputation) penalty-amount)))
+  )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    
+    (map-set user-reputation
+      { user: target-user }
+      (merge current-reputation {
+        reputation-score: new-score,
+        last-activity: stacks-block-height,
+        consecutive-successes: u0,
+        reputation-level: (get-reputation-level target-user)
+      })
+    )
+    
+    (ok new-score)
   )
 )
