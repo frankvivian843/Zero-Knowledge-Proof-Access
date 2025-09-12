@@ -9,6 +9,9 @@
 (define-constant err-invalid-commitment (err u107))
 (define-constant err-insufficient-reputation (err u108))
 (define-constant err-reputation-penalty (err u109))
+(define-constant err-access-too-early (err u110))
+(define-constant err-access-too-late (err u111))
+(define-constant err-invalid-time-window (err u112))
 
 (define-data-var proof-validity-duration uint u1440)
 (define-data-var challenge-difficulty uint u1000000)
@@ -75,6 +78,18 @@
   }
 )
 
+(define-map time-locked-resources
+  { resource-id: uint }
+  {
+    unlock-height: uint,
+    lock-duration: uint,
+    access-window-start: uint,
+    access-window-end: uint,
+    is-recurring: bool,
+    recurrence-interval: uint
+  }
+)
+
 (define-data-var next-proof-id uint u1)
 (define-data-var next-resource-id uint u1)
 (define-data-var next-session-id uint u1)
@@ -97,6 +112,10 @@
 
 (define-read-only (get-user-reputation (user principal))
   (map-get? user-reputation { user: user })
+)
+
+(define-read-only (get-time-lock-info (resource-id uint))
+  (map-get? time-locked-resources { resource-id: resource-id })
 )
 
 (define-read-only (get-contract-stats)
@@ -155,6 +174,37 @@
     (if (>= score u50) u2
     (if (>= score u10) u1
     u0)))))
+  )
+)
+
+(define-read-only (is-resource-accessible (resource-id uint))
+  (match (map-get? time-locked-resources { resource-id: resource-id })
+    time-lock
+    (let (
+      (current-height stacks-block-height)
+      (unlock-height (get unlock-height time-lock))
+      (window-start (get access-window-start time-lock))
+      (window-end (get access-window-end time-lock))
+    )
+      (if (get is-recurring time-lock)
+        (let (
+          (interval (get recurrence-interval time-lock))
+          (cycles-passed (/ (- current-height unlock-height) interval))
+          (cycle-position (mod (- current-height unlock-height) interval))
+          (window-size (- window-end window-start))
+        )
+          (and 
+            (>= current-height unlock-height)
+            (<= cycle-position window-size)
+          )
+        )
+        (and 
+          (>= current-height window-start)
+          (<= current-height window-end)
+        )
+      )
+    )
+    true
   )
 )
 
@@ -344,6 +394,7 @@
     (asserts! (>= stacks-block-height (+ (get created-at proof-data) (var-get proof-validity-duration))) err-proof-expired)
     (asserts! (>= (get access-level user-data) (get required-level resource-data)) err-access-denied)
     (asserts! (>= (get-reputation-level user) (get required-level resource-data)) err-insufficient-reputation)
+    (asserts! (is-resource-accessible resource-id) err-access-too-early)
     
     (map-set user-sessions
       { user: user }
@@ -492,5 +543,182 @@
     )
     
     (ok new-score)
+  )
+)
+
+(define-public (create-time-locked-resource 
+  (name (string-ascii 64)) 
+  (required-level uint)
+  (unlock-height uint)
+  (access-window-start uint) 
+  (access-window-end uint)
+  (is-recurring bool)
+  (recurrence-interval uint))
+  (let (
+    (resource-id (var-get next-resource-id))
+  )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (<= required-level u10) err-invalid-commitment)
+    (asserts! (> unlock-height stacks-block-height) err-invalid-time-window)
+    (asserts! (>= access-window-end access-window-start) err-invalid-time-window)
+    (asserts! (>= access-window-start unlock-height) err-invalid-time-window)
+    
+    (map-set resource-access
+      { resource-id: resource-id }
+      {
+        name: name,
+        required-level: required-level,
+        total-accesses: u0,
+        is-active: true,
+        created-by: tx-sender
+      }
+    )
+    
+    (map-set time-locked-resources
+      { resource-id: resource-id }
+      {
+        unlock-height: unlock-height,
+        lock-duration: (- access-window-end access-window-start),
+        access-window-start: access-window-start,
+        access-window-end: access-window-end,
+        is-recurring: is-recurring,
+        recurrence-interval: recurrence-interval
+      }
+    )
+    
+    (var-set next-resource-id (+ resource-id u1))
+    (ok resource-id)
+  )
+)
+
+(define-public (create-scheduled-resource 
+  (name (string-ascii 64))
+  (required-level uint)
+  (start-height uint)
+  (duration uint))
+  (let (
+    (resource-id (var-get next-resource-id))
+    (end-height (+ start-height duration))
+  )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (<= required-level u10) err-invalid-commitment)
+    (asserts! (> start-height stacks-block-height) err-invalid-time-window)
+    (asserts! (> duration u0) err-invalid-time-window)
+    
+    (map-set resource-access
+      { resource-id: resource-id }
+      {
+        name: name,
+        required-level: required-level,
+        total-accesses: u0,
+        is-active: true,
+        created-by: tx-sender
+      }
+    )
+    
+    (map-set time-locked-resources
+      { resource-id: resource-id }
+      {
+        unlock-height: start-height,
+        lock-duration: duration,
+        access-window-start: start-height,
+        access-window-end: end-height,
+        is-recurring: false,
+        recurrence-interval: u0
+      }
+    )
+    
+    (var-set next-resource-id (+ resource-id u1))
+    (ok resource-id)
+  )
+)
+
+(define-public (create-recurring-resource
+  (name (string-ascii 64))
+  (required-level uint)
+  (first-unlock uint)
+  (window-duration uint)
+  (interval uint))
+  (let (
+    (resource-id (var-get next-resource-id))
+  )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (<= required-level u10) err-invalid-commitment)
+    (asserts! (> first-unlock stacks-block-height) err-invalid-time-window)
+    (asserts! (> window-duration u0) err-invalid-time-window)
+    (asserts! (> interval window-duration) err-invalid-time-window)
+    
+    (map-set resource-access
+      { resource-id: resource-id }
+      {
+        name: name,
+        required-level: required-level,
+        total-accesses: u0,
+        is-active: true,
+        created-by: tx-sender
+      }
+    )
+    
+    (map-set time-locked-resources
+      { resource-id: resource-id }
+      {
+        unlock-height: first-unlock,
+        lock-duration: window-duration,
+        access-window-start: first-unlock,
+        access-window-end: (+ first-unlock window-duration),
+        is-recurring: true,
+        recurrence-interval: interval
+      }
+    )
+    
+    (var-set next-resource-id (+ resource-id u1))
+    (ok resource-id)
+  )
+)
+
+(define-public (update-time-lock 
+  (resource-id uint)
+  (new-unlock-height uint)
+  (new-window-start uint)
+  (new-window-end uint))
+  (let (
+    (time-lock-data (unwrap! (get-time-lock-info resource-id) err-not-registered))
+  )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (> new-unlock-height stacks-block-height) err-invalid-time-window)
+    (asserts! (>= new-window-end new-window-start) err-invalid-time-window)
+    (asserts! (>= new-window-start new-unlock-height) err-invalid-time-window)
+    
+    (map-set time-locked-resources
+      { resource-id: resource-id }
+      (merge time-lock-data {
+        unlock-height: new-unlock-height,
+        access-window-start: new-window-start,
+        access-window-end: new-window-end,
+        lock-duration: (- new-window-end new-window-start)
+      })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (extend-access-window (resource-id uint) (additional-blocks uint))
+  (let (
+    (time-lock-data (unwrap! (get-time-lock-info resource-id) err-not-registered))
+    (new-end (+ (get access-window-end time-lock-data) additional-blocks))
+  )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (> additional-blocks u0) err-invalid-time-window)
+    
+    (map-set time-locked-resources
+      { resource-id: resource-id }
+      (merge time-lock-data {
+        access-window-end: new-end,
+        lock-duration: (- new-end (get access-window-start time-lock-data))
+      })
+    )
+    
+    (ok new-end)
   )
 )
