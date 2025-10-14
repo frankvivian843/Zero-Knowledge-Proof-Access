@@ -12,6 +12,10 @@
 (define-constant err-access-too-early (err u110))
 (define-constant err-access-too-late (err u111))
 (define-constant err-invalid-time-window (err u112))
+(define-constant err-delegation-not-found (err u113))
+(define-constant err-delegation-expired (err u114))
+(define-constant err-invalid-delegation (err u115))
+(define-constant err-delegation-limit-reached (err u116))
 
 (define-data-var proof-validity-duration uint u1440)
 (define-data-var challenge-difficulty uint u1000000)
@@ -20,6 +24,8 @@
 (define-data-var total-successful-accesses uint u0)
 (define-data-var reputation-decay-rate uint u5)
 (define-data-var reputation-bonus-threshold uint u100)
+(define-data-var max-delegations-per-user uint u5)
+(define-data-var next-delegation-id uint u1)
 
 (define-map user-commitments
   { user: principal }
@@ -90,6 +96,24 @@
   }
 )
 
+(define-map access-delegations
+  { delegation-id: uint }
+  {
+    delegator: principal,
+    delegate: principal,
+    resource-id: uint,
+    created-at: uint,
+    expires-at: uint,
+    is-active: bool,
+    uses-remaining: uint
+  }
+)
+
+(define-map user-delegation-count
+  { user: principal }
+  { active-delegations: uint }
+)
+
 (define-data-var next-proof-id uint u1)
 (define-data-var next-resource-id uint u1)
 (define-data-var next-session-id uint u1)
@@ -118,6 +142,16 @@
   (map-get? time-locked-resources { resource-id: resource-id })
 )
 
+(define-read-only (get-delegation (delegation-id uint))
+  (map-get? access-delegations { delegation-id: delegation-id })
+)
+
+(define-read-only (get-user-delegation-count (user principal))
+  (default-to { active-delegations: u0 }
+    (map-get? user-delegation-count { user: user })
+  )
+)
+
 (define-read-only (get-contract-stats)
   {
     total-users: (var-get total-registered-users),
@@ -139,6 +173,25 @@
       (> (get expires-at session) stacks-block-height)
     )
     false
+  )
+)
+
+(define-read-only (is-delegation-valid (delegation-id uint))
+  (match (map-get? access-delegations { delegation-id: delegation-id })
+    delegation (and
+      (get is-active delegation)
+      (> (get expires-at delegation) stacks-block-height)
+      (> (get uses-remaining delegation) u0)
+    )
+    false
+  )
+)
+
+(define-read-only (has-delegated-access (delegate principal) (resource-id uint))
+  (let (
+    (delegation-count (get active-delegations (get-user-delegation-count delegate)))
+  )
+    (> delegation-count u0)
   )
 )
 
@@ -720,5 +773,131 @@
     )
     
     (ok new-end)
+  )
+)
+
+(define-public (delegate-access 
+  (delegate principal)
+  (resource-id uint)
+  (duration uint)
+  (max-uses uint))
+  (let (
+    (delegator tx-sender)
+    (delegation-id (var-get next-delegation-id))
+    (delegator-data (unwrap! (get-user-commitment delegator) err-not-registered))
+    (resource-data (unwrap! (get-resource-info resource-id) err-not-registered))
+    (current-count (get active-delegations (get-user-delegation-count delegator)))
+  )
+    (asserts! (is-user-registered delegator) err-not-registered)
+    (asserts! (not (is-eq delegator delegate)) err-invalid-delegation)
+    (asserts! (< current-count (var-get max-delegations-per-user)) err-delegation-limit-reached)
+    (asserts! (> duration u0) err-invalid-delegation)
+    (asserts! (> max-uses u0) err-invalid-delegation)
+    (asserts! (get is-active resource-data) err-access-denied)
+    
+    (map-set access-delegations
+      { delegation-id: delegation-id }
+      {
+        delegator: delegator,
+        delegate: delegate,
+        resource-id: resource-id,
+        created-at: stacks-block-height,
+        expires-at: (+ stacks-block-height duration),
+        is-active: true,
+        uses-remaining: max-uses
+      }
+    )
+    
+    (map-set user-delegation-count
+      { user: delegator }
+      { active-delegations: (+ current-count u1) }
+    )
+    
+    (var-set next-delegation-id (+ delegation-id u1))
+    (ok delegation-id)
+  )
+)
+
+(define-public (use-delegated-access (delegation-id uint) (proof-id uint))
+  (let (
+    (delegate tx-sender)
+    (delegation-data (unwrap! (get-delegation delegation-id) err-delegation-not-found))
+    (proof-data (unwrap! (get-proof-details proof-id) err-invalid-proof))
+    (resource-id (get resource-id delegation-data))
+    (resource-data (unwrap! (get-resource-info resource-id) err-not-registered))
+  )
+    (asserts! (is-eq delegate (get delegate delegation-data)) err-access-denied)
+    (asserts! (is-delegation-valid delegation-id) err-delegation-expired)
+    (asserts! (is-eq (get user proof-data) (get delegator delegation-data)) err-invalid-proof)
+    (asserts! (get is-verified proof-data) err-invalid-proof)
+    (asserts! (get is-active resource-data) err-access-denied)
+    
+    (map-set access-delegations
+      { delegation-id: delegation-id }
+      (merge delegation-data {
+        uses-remaining: (- (get uses-remaining delegation-data) u1)
+      })
+    )
+    
+    (map-set resource-access
+      { resource-id: resource-id }
+      (merge resource-data {
+        total-accesses: (+ (get total-accesses resource-data) u1)
+      })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (revoke-delegation (delegation-id uint))
+  (let (
+    (delegator tx-sender)
+    (delegation-data (unwrap! (get-delegation delegation-id) err-delegation-not-found))
+    (current-count (get active-delegations (get-user-delegation-count delegator)))
+  )
+    (asserts! (is-eq delegator (get delegator delegation-data)) err-access-denied)
+    (asserts! (get is-active delegation-data) err-delegation-not-found)
+    
+    (map-set access-delegations
+      { delegation-id: delegation-id }
+      (merge delegation-data { is-active: false })
+    )
+    
+    (map-set user-delegation-count
+      { user: delegator }
+      { active-delegations: (if (> current-count u0) (- current-count u1) u0) }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (extend-delegation (delegation-id uint) (additional-blocks uint))
+  (let (
+    (delegator tx-sender)
+    (delegation-data (unwrap! (get-delegation delegation-id) err-delegation-not-found))
+    (new-expiry (+ (get expires-at delegation-data) additional-blocks))
+  )
+    (asserts! (is-eq delegator (get delegator delegation-data)) err-access-denied)
+    (asserts! (get is-active delegation-data) err-delegation-expired)
+    (asserts! (> additional-blocks u0) err-invalid-delegation)
+    
+    (map-set access-delegations
+      { delegation-id: delegation-id }
+      (merge delegation-data { expires-at: new-expiry })
+    )
+    
+    (ok new-expiry)
+  )
+)
+
+(define-public (update-delegation-max (new-max uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (and (>= new-max u1) (<= new-max u20)) err-invalid-delegation)
+    
+    (var-set max-delegations-per-user new-max)
+    (ok true)
   )
 )
