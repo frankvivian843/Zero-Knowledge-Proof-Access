@@ -16,6 +16,9 @@
 (define-constant err-delegation-expired (err u114))
 (define-constant err-invalid-delegation (err u115))
 (define-constant err-delegation-limit-reached (err u116))
+(define-constant err-no-session (err u117))
+(define-constant err-invalid-session (err u118))
+(define-constant err-invalid-duration (err u119))
 
 (define-data-var proof-validity-duration uint u1440)
 (define-data-var challenge-difficulty uint u1000000)
@@ -899,5 +902,69 @@
     
     (var-set max-delegations-per-user new-max)
     (ok true)
+  )
+)
+
+(define-public (start-session (proof-id uint) (duration uint))
+  (let (
+    (user tx-sender)
+    (session-id (var-get next-session-id))
+    (proof-data (unwrap! (get-proof-details proof-id) err-invalid-proof))
+  )
+    (asserts! (is-eq (get user proof-data) user) err-access-denied)
+    (asserts! (get is-verified proof-data) err-invalid-proof)
+    (asserts! (> duration u0) err-invalid-duration)
+    (asserts! (>= stacks-block-height (+ (get created-at proof-data) (var-get proof-validity-duration))) err-proof-expired)
+    
+    (map-set user-sessions
+      { user: user }
+      {
+        session-id: session-id,
+        proof-id: proof-id,
+        expires-at: (+ stacks-block-height duration),
+        is-active: true
+      }
+    )
+    
+    (var-set next-session-id (+ session-id u1))
+    (ok session-id)
+  )
+)
+
+(define-public (renew-session (additional-blocks uint))
+  (let (
+    (user tx-sender)
+  )
+    (asserts! (> additional-blocks u0) err-invalid-duration)
+    (match (map-get? user-sessions { user: user })
+      session (begin
+        (asserts! (get is-active session) err-invalid-session)
+        (map-set user-sessions
+          { user: user }
+          (merge session {
+            expires-at: (+ (get expires-at session) additional-blocks)
+          })
+        )
+        (ok (get expires-at (unwrap-panic (map-get? user-sessions { user: user }))))
+      )
+      err-no-session
+    )
+  )
+)
+
+(define-public (end-session)
+  (let (
+    (user tx-sender)
+  )
+    (match (map-get? user-sessions { user: user })
+      session (begin
+        (map-set user-sessions
+          { user: user }
+          (merge session { is-active: false })
+        )
+        (ok true)
+      )
+      err-no-session
+    )
   )
 )
