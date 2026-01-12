@@ -19,6 +19,10 @@
 (define-constant err-no-session (err u117))
 (define-constant err-invalid-session (err u118))
 (define-constant err-invalid-duration (err u119))
+(define-constant err-voucher-not-found (err u120))
+(define-constant err-voucher-expired (err u121))
+(define-constant err-voucher-inactive (err u122))
+(define-constant err-invalid-voucher (err u123))
 
 (define-data-var proof-validity-duration uint u1440)
 (define-data-var challenge-difficulty uint u1000000)
@@ -117,6 +121,17 @@
   { active-delegations: uint }
 )
 
+(define-map access-vouchers
+  { voucher: (buff 32) }
+  {
+    resource-id: uint,
+    expires-at: uint,
+    is-active: bool,
+    uses-remaining: uint,
+    issued-by: principal
+  }
+)
+
 (define-data-var next-proof-id uint u1)
 (define-data-var next-resource-id uint u1)
 (define-data-var next-session-id uint u1)
@@ -155,6 +170,10 @@
   )
 )
 
+(define-read-only (get-voucher (voucher (buff 32)))
+  (map-get? access-vouchers { voucher: voucher })
+)
+
 (define-read-only (get-contract-stats)
   {
     total-users: (var-get total-registered-users),
@@ -176,6 +195,61 @@
       (> (get expires-at session) stacks-block-height)
     )
     false
+  )
+)
+
+(define-public (issue-voucher (voucher (buff 32)) (resource-id uint) (expires-in uint) (max-uses uint))
+  (let (
+    (resource-data (unwrap! (get-resource-info resource-id) err-not-registered))
+    (existing (map-get? access-vouchers { voucher: voucher }))
+    (expiry (+ stacks-block-height expires-in))
+  )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (is-none existing) err-invalid-voucher)
+    (asserts! (get is-active resource-data) err-access-denied)
+    (asserts! (> expires-in u0) err-invalid-time-window)
+    (asserts! (> max-uses u0) err-invalid-voucher)
+    (map-set access-vouchers
+      { voucher: voucher }
+      {
+        resource-id: resource-id,
+        expires-at: expiry,
+        is-active: true,
+        uses-remaining: max-uses,
+        issued-by: tx-sender
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (redeem-voucher (voucher (buff 32)))
+  (let (
+    (voucher-data (unwrap! (get-voucher voucher) err-voucher-not-found))
+    (resource-id (get resource-id voucher-data))
+    (resource-data (unwrap! (get-resource-info resource-id) err-not-registered))
+    (current-uses (get uses-remaining voucher-data))
+    (new-uses (if (> current-uses u0) (- current-uses u1) u0))
+    (new-active (if (> new-uses u0) true false))
+  )
+    (asserts! (get is-active voucher-data) err-voucher-inactive)
+    (asserts! (> (get expires-at voucher-data) stacks-block-height) err-voucher-expired)
+    (asserts! (get is-active resource-data) err-access-denied)
+    (asserts! (is-resource-accessible resource-id) err-access-too-early)
+    (map-set access-vouchers
+      { voucher: voucher }
+      (merge voucher-data {
+        uses-remaining: new-uses,
+        is-active: new-active
+      })
+    )
+    (map-set resource-access
+      { resource-id: resource-id }
+      (merge resource-data {
+        total-accesses: (+ (get total-accesses resource-data) u1)
+      })
+    )
+    (ok resource-id)
   )
 )
 
